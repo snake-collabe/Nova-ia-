@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#080914"><link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#080914"><link rel="icon" href="icon.svg"><link rel="manifest" href="manifest.webmanifest">
 <title>NOVA AI — Moteur local</title>
 <style>
 :root{color-scheme:dark;--bg:#080914;--panel:#111426;--cyan:#42e8ff;--pink:#ff3bd4;--muted:#a8adc8}
@@ -14,16 +14,21 @@ input,textarea,select{width:100%;background:#080b18;color:white;border:1px solid
 </style></head>
 <body>
 <header><div class="logo">✦</div><div><h1>NOVA AI</h1><small>MOTEUR D'INFÉRENCE LOCAL · GGUF</small></div></header>
-<section class="panel"><h2>1 · Importer ton modèle GGUF</h2>
-<p class="muted">Sélectionne un fichier .gguf stocké dans l'app Fichiers. Commence avec un modèle très petit (0,5B à 1B, quantification Q4).</p>
-<input id="modelFile" type="file" accept=".gguf,application/octet-stream">
-<div class="row"><button class="primary" id="load">Charger le modèle</button><button id="unload" disabled>Décharger</button></div>
+<section class="panel"><h2>1 · Installer ton modèle GGUF (jusqu'à 10 Go)</h2>
+<p class="muted">Sélectionne un fichier .gguf (ou tous les morceaux « -00001-of-0000N.gguf » d'un modèle découpé). Il est copié <b>une seule fois</b> dans le stockage persistant du navigateur (OPFS) : ensuite il reste installé, sans le réimporter à chaque visite.</p>
+<input id="modelFile" type="file" accept=".gguf,application/octet-stream" multiple>
+<div class="row"><button class="primary" id="install">Installer le modèle</button></div>
+<div id="progressWrap" hidden><progress id="progress" max="100" value="0" style="width:100%"></progress></div>
+<div id="storageInfo" class="status tiny">Stockage : analyse…</div>
+<h2 style="margin-top:16px">Modèles installés</h2>
+<select id="modelList" size="1"><option value="">— aucun modèle installé —</option></select>
+<div class="row"><button class="primary" id="load" disabled>Charger</button><button id="unload" disabled>Décharger</button><button id="remove" disabled>Supprimer</button></div>
 <div id="modelStatus" class="status" aria-live="polite">Aucun modèle chargé.</div>
 </section>
 <section class="panel"><h2>2 · Assistant</h2>
 <label for="assistant">Nom de l'assistant</label><input id="assistant" value="NOVA">
 <label for="system">Instructions de l'assistant</label><textarea id="system">Tu es NOVA, un assistant utile, clair et amical. Réponds en français.</textarea>
-<label for="ctx">Contexte (tokens)</label><select id="ctx"><option value="512">512 — plus prudent pour iPhone</option><option value="1024" selected>1024 — recommandé pour commencer</option><option value="2048">2048 — peut manquer de mémoire</option></select>
+<label for="ctx">Contexte (tokens)</label><select id="ctx"><option value="512">512 — plus prudent pour iPhone</option><option value="1024" selected>1024 — recommandé pour commencer</option><option value="2048">2048 — peut manquer de mémoire</option><option value="4096">4096 — gros modèles, beaucoup de RAM</option></select>
 </section>
 <section class="panel"><h2>3 · Conversation locale</h2><div id="chat" class="chat"><p class="muted">Charge un modèle GGUF pour commencer. Les messages ne sont pas envoyés à un serveur IA.</p></div>
 <textarea id="prompt" placeholder="Écris ton message…" rows="3"></textarea>
@@ -32,31 +37,109 @@ input,textarea,select{width:100%;background:#080b18;color:white;border:1px solid
 </section>
 <section class="panel tiny"><h2>À savoir</h2>
 <p class="warning">Compatibilité non garantie sur iPhone SE 2020 (3 Go de RAM). Safari peut fermer l'onglet si le modèle est trop lourd. Essaie d'abord un GGUF de moins de 500 Mo et un contexte de 512 ou 1024 tokens.</p>
-<p>Ce prototype utilise wllama et télécharge le moteur WebAssembly depuis un CDN lors de sa première utilisation : connexion Internet nécessaire pour cette initialisation. Le fichier GGUF choisi est lu localement. Cette version ne garantit pas la conservation du modèle après fermeture de Safari et n'est pas encore intégrée à l'application NOVA complète.</p>
+<p>Ce prototype utilise wllama et télécharge le moteur WebAssembly depuis un CDN lors de sa première utilisation : connexion Internet nécessaire pour cette initialisation. Le fichier GGUF choisi est lu localement. Les modèles installés (jusqu'à 10 Go) sont conservés dans le stockage du navigateur (OPFS) ; au-delà de ~4 Go, le navigateur doit supporter WebAssembly Memory64 et disposer de beaucoup de RAM. Ce prototype n'est pas encore intégré à l'application NOVA complète.</p>
 <p>Le projet wllama : <a href="https://github.com/ngxson/wllama">GitHub officiel</a>. Utilisation selon sa licence et celle du modèle téléchargé.</p></section>
 <script type="module">
 const $=id=>document.getElementById(id);
-let engine=null, modelLoaded=false, history=[];
-function status(id,msg){$(id).textContent=msg}
-function addMsg(role,content){const el=document.createElement('div');el.className='msg '+(role==='user'?'user':'ai');el.textContent=(role==='user'?'Toi':'NOVA')+' : '+content;$('chat').append(el);$('chat').scrollTop=$('chat').scrollHeight}
+const MAX_BYTES=10*1024**3;            // limite : 10 Go (somme de tous les morceaux)
+const WLLAMA='https://esm.sh/@wllama/wllama@3.13.0';
+let lib=null, engine=null, cm=null, mm=null, modelLoaded=false, history=[];
+const status=(id,msg)=>{$(id).textContent=msg};
+const mo=n=>(n/1024/1024).toFixed(0)+' Mo', go=n=>(n/1024**3).toFixed(2)+' Go';
+const fmt=n=>n>=1024**3?go(n):mo(n);
+function addMsg(role,content){const el=document.createElement('div');el.className='msg '+(role==='user'?'user':'ai');el.textContent=(role==='user'?'Toi':($('assistant').value||'NOVA'))+' : '+content;$('chat').append(el);$('chat').scrollTop=$('chat').scrollHeight}
+// Modèles > 4 Go : nécessitent WebAssembly Memory64 (Chrome/Edge/Firefox récents, pas Safari iOS).
+const hasMem64=()=>{try{return WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,5,3,1,4,1]))}catch{return false}};
+
+async function init(){
+ if(lib)return;
+ lib=await import(WLLAMA);
+ cm=new lib.CacheManager();
+ mm=new lib.ModelManager({cacheManager:cm});
+}
+async function storageInfo(){
+ let t='';
+ try{
+  if(navigator.storage?.persist){const ok=await navigator.storage.persist();t+=ok?'Stockage persistant : accordé. ':'Stockage persistant : non garanti (le navigateur peut vider le cache si l\u2019espace manque). '}
+  if(navigator.storage?.estimate){const e=await navigator.storage.estimate();t+=`\nUtilisé : ${go(e.usage||0)} / disponible : ${go(e.quota||0)}.`}
+ }catch{}
+ t+=hasMem64()?'\nMemory64 : OK (modèles > 4 Go possibles selon la RAM).':'\nMemory64 : indisponible → modèles limités à ~2–4 Go sur ce navigateur.';
+ status('storageInfo',t.trim());
+}
+async function refreshList(){
+ const sel=$('modelList');sel.innerHTML='';
+ let models=[];
+ try{await init();models=await mm.getModels()}catch(e){status('modelStatus','Liste indisponible (Internet requis au 1er lancement) : '+(e?.message||e))}
+ if(!models.length){sel.innerHTML='<option value="">— aucun modèle installé —</option>'}
+ for(const m of models){const o=document.createElement('option');o.value=m.url;o.textContent=`${decodeURIComponent(m.url.split('/').pop())} · ${fmt(m.size)}`;sel.append(o)}
+ const has=models.length>0;$('load').disabled=!has||modelLoaded;$('remove').disabled=!has;
+ return models;
+}
+
+$('install').addEventListener('click',async()=>{
+ const files=[...$('modelFile').files].sort((a,b)=>a.name.localeCompare(b.name));
+ if(!files.length){status('modelStatus','Choisis d’abord un fichier .gguf.');return}
+ if(files.some(f=>!f.name.toLowerCase().endsWith('.gguf'))){status('modelStatus','Format refusé : uniquement des fichiers .gguf.');return}
+ const total=files.reduce((n,f)=>n+f.size,0);
+ if(total>MAX_BYTES){status('modelStatus',`Modèle trop gros : ${go(total)} (limite ${go(MAX_BYTES)}).`);return}
+ try{const e=await navigator.storage?.estimate?.();if(e?.quota&&total>e.quota-(e.usage||0)){status('modelStatus',`Espace insuffisant : il faut ${go(total)}, disponible ${go(e.quota-(e.usage||0))}.`);return}}catch{}
+ $('install').disabled=true;$('progressWrap').hidden=false;$('progress').value=0;
+ try{
+  await init();
+  let done=0;
+  for(const f of files){
+   const url='local:///'+encodeURIComponent(f.name);      // identifiant interne (finit par .gguf)
+   const name=await cm.getNameFromURL(url);
+   status('modelStatus',`Installation de ${f.name} (${fmt(f.size)})…`);
+   const base=done;
+   const reader=f.stream().getReader();
+   const stream=new ReadableStream({async pull(c){const {done:d,value}=await reader.read();if(d){c.close();return}done+=value.byteLength;$('progress').value=done/total*100;c.enqueue(value)},cancel(r){return reader.cancel(r)}});
+   await cm.write(name,stream,{etag:'local'+f.size,originalSize:f.size,originalURL:url});
+   done=base+f.size;
+  }
+  status('modelStatus',`Installé ✔ (${fmt(total)}). Sélectionne-le dans la liste puis clique sur Charger.`);
+  $('modelFile').value='';
+  await refreshList();storageInfo();
+ }catch(e){status('modelStatus','Échec de l’installation : '+(e?.message||String(e))+'\nEspace disque insuffisant ou stockage bloqué (navigation privée ?).')}
+ finally{$('install').disabled=false;$('progressWrap').hidden=true}
+});
+
 $('load').addEventListener('click',async()=>{
- const file=$('modelFile').files[0];if(!file){status('modelStatus','Choisis d’abord un fichier .gguf.');return}
- if(!file.name.toLowerCase().endsWith('.gguf')){status('modelStatus','Format refusé : sélectionne un fichier .gguf.');return}
- if(file.size>1900*1024*1024){status('modelStatus','Fichier trop gros pour ce prototype navigateur (limite pratique proche de 2 Go).');return}
+ const url=$('modelList').value;if(!url){status('modelStatus','Aucun modèle installé.');return}
  $('load').disabled=true;$('send').disabled=true;status('modelStatus','Initialisation du moteur… Le premier chargement nécessite Internet.');
  try{
-  const {Wllama}=await import('https://esm.sh/@wllama/wllama@3.13.0');
-  const WasmFromCDN=(await import('https://esm.sh/@wllama/wllama@3.13.0/esm/wasm-from-cdn.js')).default;
-  engine=new Wllama(WasmFromCDN);
-  status('modelStatus',`Chargement de ${file.name} (${(file.size/1024/1024).toFixed(0)} Mo)…`);
-  await engine.loadModel([file],{n_ctx:Number($('ctx').value),n_threads:1});
+  await init();
+  const WasmFromCDN=(await import(WLLAMA+'/esm/wasm-from-cdn.js')).default;
+  engine=new lib.Wllama(WasmFromCDN,{cacheManager:cm,modelManager:mm});
+  const model=(await mm.getModels()).find(m=>m.url===url);
+  if(!model)throw new Error('modèle introuvable dans le stockage');
+  if(model.size>4*1024**3&&!hasMem64())throw new Error('ce modèle dépasse 4 Go et ce navigateur ne supporte pas WebAssembly Memory64.');
+  status('modelStatus',`Chargement de ${decodeURIComponent(url.split('/').pop())} (${fmt(model.size)})…`);
+  await engine.loadModel(model,{n_ctx:Number($('ctx').value),n_threads:Math.max(1,Math.min(4,(navigator.hardwareConcurrency||2)-1))});
   modelLoaded=true;$('send').disabled=false;$('unload').disabled=false;
-  status('modelStatus',`Modèle chargé : ${file.name}\nLe modèle est actif dans cette session.`);
+  status('modelStatus',`Modèle chargé : ${decodeURIComponent(url.split('/').pop())}\nLe modèle reste installé après fermeture de la page.`);
   $('chat').innerHTML='';history=[];
- }catch(e){engine=null;modelLoaded=false;status('modelStatus','Échec du chargement : '+(e?.message||String(e))+'\nVérifie le modèle, la mémoire disponible et la connexion Internet pour le moteur WebAssembly.');}
- finally{$('load').disabled=false}
+ }catch(e){try{await engine?.exit()}catch{}engine=null;modelLoaded=false;$('load').disabled=false;status('modelStatus','Échec du chargement : '+(e?.message||String(e))+'\nVérifie la mémoire disponible, le contexte choisi et la connexion Internet pour le moteur WebAssembly.');}
 });
-$('unload').addEventListener('click',async()=>{try{await engine?.退出?.()}catch{}engine=null;modelLoaded=false;history=[];$('send').disabled=true;$('unload').disabled=true;status('modelStatus','Modèle déchargé. Recharge la page si la mémoire ne se libère pas.');});
+
+$('unload').addEventListener('click',async()=>{
+ try{await engine?.exit()}catch{}
+ engine=null;modelLoaded=false;history=[];$('send').disabled=true;$('unload').disabled=true;$('load').disabled=!$('modelList').value;
+ status('modelStatus','Modèle déchargé (toujours installé). Recharge la page si la mémoire ne se libère pas.');
+});
+
+$('remove').addEventListener('click',async()=>{
+ const url=$('modelList').value;if(!url)return;
+ if(!confirm('Supprimer ce modèle du stockage ?'))return;
+ try{
+  if(modelLoaded)$('unload').click();
+  const m=(await mm.getModels({includeInvalid:true})).find(m=>m.url===url);
+  await m?.remove();
+  status('modelStatus','Modèle supprimé.');
+ }catch(e){status('modelStatus','Suppression impossible : '+(e?.message||e))}
+ await refreshList();storageInfo();
+});
+
 $('send').addEventListener('click',async()=>{
  const prompt=$('prompt').value.trim();if(!prompt||!modelLoaded)return;
  $('prompt').value='';$('send').disabled=true;addMsg('user',prompt);
@@ -70,5 +153,7 @@ $('send').addEventListener('click',async()=>{
  }catch(e){status('genStatus','Erreur de génération : '+(e?.message||String(e)));}
  finally{$('send').disabled=!modelLoaded}
 });
+
+storageInfo();refreshList();
 if('serviceWorker' in navigator && location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js').catch(()=>{});
 </script></body></html>
